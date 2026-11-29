@@ -484,8 +484,8 @@ jobs:
           CERT_PATH="${Z_AUTO_NAME_TEST_OUTPUTS_CERTIFICATE_PATH}"
           CERT_NAME="${Z_AUTO_NAME_TEST_OUTPUTS_CERTIFICATE_NAME}"
           
-          # Verify certificate-name follows expected pattern (custom-ca-*.crt)
-          if [[ ! "$CERT_NAME" =~ ^custom-ca-[0-9]+\.crt$ ]]; then
+          # Verify certificate-name follows expected pattern (custom-ca-<16 hex of sha256>.crt)
+          if [[ ! "$CERT_NAME" =~ ^custom-ca-[0-9a-f]{16}\.crt$ ]]; then
             echo "✗ Auto-generated certificate name does not match expected pattern: $CERT_NAME"
             exit 1
           fi
@@ -553,7 +553,165 @@ jobs:
             || { echo "::error::rejected, but not by the runtime guard"; exit 1; }
           ! grep -q 'evil.example.com' buildkit.toml 2>/dev/null \
             || { echo "::error::the injected registry mirror reached buildkit.toml"; exit 1; }
-          echo "✓ TOML-injecting buildkit-runtime refused"
+          test ! -e /usr/local/share/ca-certificates/toml-guard.crt \
+            || { echo "::error::buildkit-runtime was rejected only after the certificate was installed"; exit 1; }
+          echo "✓ TOML-injecting buildkit-runtime refused before anything was installed"
+
+      - name: Test - an unrecognised certificate input explains itself
+        env:
+          INPUT_CERTIFICATE: 'certs/does-not-exist.crt'
+          INPUT_CERTIFICATE_NAME: 'unknown-input.crt'
+          INPUT_VERBOSE: 'false'
+          INPUT_GENERATE_BUILDKIT: 'false'
+        run: |
+          set +e
+          out=$(bash ./install-certificate.sh 2>&1); rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -ne 0 || { echo "::error::a missing file was accepted"; exit 1; }
+          echo "$out" | grep -q 'Could not determine certificate source type' \
+            || { echo "::error::failed without the explanation"; exit 1; }
+          echo "✓ unrecognised input fails with the explanation"
+
+      - name: Test - rejects an http:// certificate URL
+        env:
+          INPUT_CERTIFICATE: 'http://pki.example.invalid/ca.crt'
+          INPUT_CERTIFICATE_NAME: 'insecure-url.crt'
+          INPUT_VERBOSE: 'false'
+          INPUT_GENERATE_BUILDKIT: 'false'
+        run: |
+          set +e
+          out=$(bash ./install-certificate.sh 2>&1); rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -ne 0 || { echo "::error::an http:// URL was accepted"; exit 1; }
+          echo "$out" | grep -q 'uses http://' || { echo "::error::rejected, but not by the scheme check"; exit 1; }
+          test ! -e /usr/local/share/ca-certificates/insecure-url.crt || { echo "::error::certificate was installed"; exit 1; }
+          echo "✓ http:// URL refused"
+
+      - name: Test - rejects a certificate-name that update-ca-certificates would ignore
+        env:
+          INPUT_CERTIFICATE: test-certs/test-ca.crt
+          INPUT_CERTIFICATE_NAME: 'corp-root.pem'
+          INPUT_VERBOSE: 'false'
+          INPUT_GENERATE_BUILDKIT: 'false'
+        run: |
+          set +e
+          out=$(bash ./install-certificate.sh 2>&1); rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -ne 0 || { echo "::error::a name without .crt was accepted"; exit 1; }
+          echo "$out" | grep -q 'must end in .crt' || { echo "::error::rejected, but not by the suffix check"; exit 1; }
+          test ! -e /usr/local/share/ca-certificates/corp-root.pem || { echo "::error::certificate was installed"; exit 1; }
+          echo "✓ name without .crt refused"
+
+      - name: Test - rejects a private key and a corrupt certificate
+        env:
+          INPUT_VERBOSE: 'false'
+          INPUT_GENERATE_BUILDKIT: 'false'
+        run: |
+          check() {
+            want="$1"; content="$2"
+            name="content-$(openssl rand -hex 4).crt"
+            set +e
+            out=$(INPUT_CERTIFICATE="$content" INPUT_CERTIFICATE_NAME="$name" bash ./install-certificate.sh 2>&1); rc=$?
+            set -e
+            test "$rc" -ne 0 || { echo "$out"; echo "::error::accepted content that should fail with '$want'"; exit 1; }
+            echo "$out" | grep -qF -- "$want" || { echo "$out"; echo "::error::rejected, but not with '$want'"; exit 1; }
+            test ! -e "/usr/local/share/ca-certificates/$name" || { echo "::error::'$want' content was installed"; exit 1; }
+            echo "✓ rejected: $want"
+          }
+          check 'contains a private key' "$(cat test-certs/test-ca.crt test-certs/test-key.pem)"
+          # Flip characters in the first base64 line: still PEM-shaped, no longer a certificate.
+          check 'could not be parsed' "$(sed '2s/^..../AAAA/' test-certs/test-ca.crt)"
+          check 'BEGIN CERTIFICATE line(s) but' "$(head -n -1 test-certs/test-ca.crt)"
+
+      - name: Test - a large inline bundle is recognised
+        env:
+          INPUT_CERTIFICATE_NAME: 'large-bundle.crt'
+          INPUT_VERBOSE: 'false'
+          INPUT_GENERATE_BUILDKIT: 'false'
+        run: |
+          # Well over the 64 KB pipe buffer, where `echo | grep -q` under pipefail used to fail,
+          # and under the 128 KB Linux limit on one environment variable, which no input can
+          # exceed. That failure is a race: measured at this size, 200/200 runs on bash 5.3 but
+          # only 6/200 on this runner's bash 5.1. So this proves a large bundle installs; it
+          # does NOT reliably catch a reintroduced pipe check here.
+          bundle=$(for _ in $(seq 90); do cat test-certs/test-ca.crt; done)
+          test "${#bundle}" -gt 100000 || { echo "::error::test bundle is only ${#bundle} bytes"; exit 1; }
+          test "${#bundle}" -lt 131072 || { echo "::error::test bundle is ${#bundle} bytes, over the env limit"; exit 1; }
+          set +e
+          out=$(INPUT_CERTIFICATE="$bundle" bash ./install-certificate.sh 2>&1); rc=$?
+          set -e
+          echo "$out" | grep -v 'BEGIN\|END\|^[A-Za-z0-9+/=]*$' | tail -n 5
+          test "$rc" -eq 0 || { echo "::error::install of a ${#bundle}-byte inline bundle failed (rc=$rc)"; exit 1; }
+          echo "$out" | grep -q 'Auto-detected: Inline certificate content' || { echo "::error::bundle not detected as inline"; exit 1; }
+          echo "$out" | grep -q '(90 certificate(s))' || { echo "::error::not all 90 certificates were validated"; exit 1; }
+          test -f /usr/local/share/ca-certificates/large-bundle.crt || { echo "::error::bundle not installed"; exit 1; }
+          echo "✓ ${#bundle}-byte inline bundle installed"
+
+      - name: Test - auto-generated names differ for different CAs
+        run: |
+          openssl req -x509 -newkey rsa:2048 -keyout "$RUNNER_TEMP/second-key.pem" \
+            -out "$RUNNER_TEMP/second-ca.crt" -days 1 -nodes -subj "/CN=second.example.com"
+          name_for() {
+            out_file=$(mktemp)
+            GITHUB_OUTPUT="$out_file" INPUT_CERTIFICATE="$1" INPUT_CERTIFICATE_NAME='' \
+              INPUT_VERBOSE='false' INPUT_GENERATE_BUILDKIT='false' bash ./install-certificate.sh >/dev/null
+            sed -n '/^certificate-name<</{n;p;}' "$out_file"
+          }
+          # A timestamp name collided only within one second, which a test cannot force; the
+          # hash-form pattern in the auto-name test is what rules a timestamp name out. This
+          # checks the replacement: different content, different name, both installed.
+          a=$(name_for test-certs/test-ca.crt)
+          b=$(name_for "$RUNNER_TEMP/second-ca.crt")
+          echo "first: $a  second: $b"
+          test -n "$a" && test -n "$b" || { echo "::error::a name output is missing"; exit 1; }
+          test "$a" != "$b" || { echo "::error::two different CAs got the same name"; exit 1; }
+          test -f "/usr/local/share/ca-certificates/$a" && test -f "/usr/local/share/ca-certificates/$b" \
+            || { echo "::error::one CA replaced the other"; exit 1; }
+          echo "✓ distinct CAs get distinct names"
+
+      - name: Test - a buildkit.toml the repository owns is not overwritten
+        env:
+          INPUT_CERTIFICATE: test-certs/test-ca.crt
+          INPUT_CERTIFICATE_NAME: 'buildkit-owned.crt'
+          INPUT_VERBOSE: 'false'
+          INPUT_GENERATE_BUILDKIT: 'true'
+          INPUT_BUILDKIT_REGISTRIES: 'git.example.com'
+        run: |
+          printf '# repository-owned buildkitd config\n[worker.oci]\n  gc = true\n' > buildkit.toml
+          before=$(sha256sum buildkit.toml)
+          set +e
+          out=$(bash ./install-certificate.sh 2>&1); rc=$?
+          set -e
+          echo "$out"
+          test "$rc" -ne 0 || { echo "::error::a repository-owned buildkit.toml was overwritten"; exit 1; }
+          echo "$out" | grep -q 'not generated by this action' || { echo "::error::rejected, but not by the overwrite guard"; exit 1; }
+          test "$(sha256sum buildkit.toml)" = "$before" || { echo "::error::buildkit.toml was modified"; exit 1; }
+          test ! -e /usr/local/share/ca-certificates/buildkit-owned.crt || { echo "::error::certificate was installed"; exit 1; }
+          rm -f buildkit.toml
+          echo "✓ repository-owned buildkit.toml left alone"
+
+      # Checks the script's own output only. With verbose on, set -x prints the raw URL and
+      # only the runner's ::add-mask:: hides it, which this test cannot observe.
+      - name: Test - URL credentials are not logged
+        env:
+          INPUT_CERTIFICATE: 'https://ci-user:s3cr3t-pw@127.0.0.1:9/ca.crt?token=t0k3n-val'
+          INPUT_CERTIFICATE_NAME: 'url-secret.crt'
+          INPUT_VERBOSE: 'false'
+          INPUT_GENERATE_BUILDKIT: 'false'
+        run: |
+          set +e
+          out=$(bash ./install-certificate.sh 2>&1); rc=$?
+          set -e
+          test "$rc" -ne 0 || { echo "::error::download from a closed port succeeded"; exit 1; }
+          echo "$out" | grep -qx '::add-mask::s3cr3t-pw' || { echo "::error::password not masked"; exit 1; }
+          echo "$out" | grep -qx '::add-mask::t0k3n-val' || { echo "::error::query token not masked"; exit 1; }
+          leaked=$(echo "$out" | grep -v '^::add-mask::' | grep -E 's3cr3t-pw|t0k3n-val' || true)
+          test -z "$leaked" || { echo "::error::credentials reached the log"; exit 1; }
+          echo "$out" | grep -v '^::add-mask::'
+          echo "✓ URL credentials redacted and masked"
 
       - name: Test - step outputs survive a newline in the value
         run: |

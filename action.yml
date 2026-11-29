@@ -10,13 +10,13 @@ inputs:
   certificate:
     description: |
       Certificate source: auto-detects file path, URL, or inline content.
-      - URL: starts with http:// or https:// (e.g., 'https://pki.company.com/ca.crt')
+      - URL: starts with https:// (e.g., 'https://pki.company.com/ca.crt'); http:// is rejected
       - File path: relative or absolute path to certificate file (e.g., 'certs/ca.crt')
       - Inline: contains -----BEGIN CERTIFICATE----- markers (e.g., from secrets)
     required: true
   
   certificate-name:
-    description: 'Name for the certificate file (auto-generated if not specified)'
+    description: 'Name for the certificate file; must end in .crt (derived from the certificate content if not specified)'
     required: false
     default: ''
   
@@ -26,7 +26,7 @@ inputs:
     default: 'false'
   
   generate-buildkit:
-    description: 'Generate buildkit.toml configuration file with CA certificate settings'
+    description: 'Generate buildkit.toml in the working directory with CA certificate settings. An existing buildkit.toml this action did not generate is never overwritten; the step fails instead'
     required: false
     default: 'false'
 

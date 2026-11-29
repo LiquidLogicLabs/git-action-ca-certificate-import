@@ -91,9 +91,9 @@ Each `buildkit-registries` entry is a `host[:port]`, without a scheme or path. T
 | Input | Description | Required | Default |
 |-------|-------------|----------|---------|
 | `certificate` | Certificate source: auto-detects file path, URL, or inline content. See [Input Methods](#input-methods) below | Yes | - |
-| `certificate-name` | Name for certificate file | No | Auto-generated |
+| `certificate-name` | Name for certificate file. Must end in `.crt`: `update-ca-certificates` ignores any other file | No | Derived from the certificate content (`custom-ca-<hash>.crt`) |
 | `verbose` | Enable verbose debug logging | No | `false` |
-| `generate-buildkit` | Generate buildkit.toml configuration file | No | `false` |
+| `generate-buildkit` | Generate `buildkit.toml` in the working directory. An existing `buildkit.toml` this action did not generate is never overwritten; the step fails instead | No | `false` |
 | `buildkit-registries` | Registry host(s) BuildKit must trust the CA for: newline- or comma-separated `host[:port]` values. One `[registry."<host>"]` table is generated per host. See [With BuildKit](#with-buildkit-dockersetup-buildx-action) | No | - |
 | `buildkit-runtime` | Container runtime for BuildKit (e.g., 'io.containerd.runc.v2'). Leave empty to omit runtime configuration | No | - |
 | `skip-certificate-check` | Skip TLS certificate verification when downloading certificates from URLs | No | `false` |
@@ -114,7 +114,7 @@ No special permissions are required. Typical workflows need `contents: read` for
 
 1. **Auto-Detects Source**: Automatically detects if input is a URL, file path, or inline content
 2. **Acquires Certificate**: Downloads from URL, reads from file, or uses inline content
-3. **Validates Format**: Ensures certificate is valid PEM format
+3. **Validates Format**: Every PEM block must be a certificate that `openssl` parses; input holding a private key or any other PEM block is rejected
 4. **System Installation**: Copies to `/usr/local/share/ca-certificates/` and runs `update-ca-certificates`
 5. **BuildKit Configuration** (optional): Generates a `buildkit.toml` with a `[registry."<host>"]` CA entry for each host in `buildkit-registries`
 6. **Reports Success**: Outputs installation path, certificate name, and buildkit.toml path
@@ -140,7 +140,7 @@ The action **auto-detects** the certificate source type - just provide the certi
    certificate: 'certs/company-ca.crt'
    ```
 
-2. **URL** - Download certificate from a web location (auto-detected if starts with `http://` or `https://`)
+2. **URL** - Download certificate from a web location (auto-detected if it starts with `https://`). `http://` is rejected: a CA fetched over plain HTTP can be replaced in transit. Credentials in the URL are masked in the log
    ```yaml
    certificate: 'https://pki.company.com/ca.crt'
    ```
