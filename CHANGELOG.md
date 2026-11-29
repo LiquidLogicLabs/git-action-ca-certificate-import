@@ -1,3 +1,12 @@
+# [3.2.0](https://github.com/LiquidLogicLabs/git-action-ca-certificate-import/compare/v3.1.1...v3.2.0) (2026-11-29)
+
+
+### Bug Fixes
+
+* **install:** harden certificate input handling from code review ([95039a2](https://github.com/LiquidLogicLabs/git-action-ca-certificate-import/commit/95039a2c08be2c094364257fca73e63ca1a35667))
+
+
+
 ## [3.1.1](https://github.com/LiquidLogicLabs/git-action-ca-certificate-import/compare/v3.1.0...v3.1.1) (2026-10-13)
 
 
